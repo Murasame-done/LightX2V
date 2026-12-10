@@ -43,6 +43,8 @@ bash scripts/longcat_video_avatar/run_longcat_video_avatar_s2v_sp4.sh
 
 ## 共用参数
 
+默认开启 NAG 抑制字幕，负向提示词为 `字幕`。命令行加 `--no-enable_nag`，或在 HTTP 请求中传 `"enable_nag": false`，即可关闭。
+
 同一个参数在命令行中写作 `--num_segments 2`，在 HTTP 请求中写作 `"num_segments": 2`。
 
 | 需求 | 参数 |

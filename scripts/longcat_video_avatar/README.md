@@ -43,6 +43,8 @@ bash scripts/longcat_video_avatar/run_longcat_video_avatar_s2v_sp4.sh
 
 ## Shared parameters
 
+Subtitle suppression uses NAG by default with the negative prompt `字幕`. Pass `--no-enable_nag` on the CLI or send `"enable_nag": false` in the HTTP request to turn it off.
+
 For example, pass `--num_segments 2` on the command line or `"num_segments": 2` in the HTTP request.
 
 | Goal | Arguments |

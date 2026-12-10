@@ -9,6 +9,8 @@ from PIL import Image, ImageOps
 from diffusers.image_processor import VaeImageProcessor
 from loguru import logger
 
+from lightx2v.common.ops.guidance.nag_state import NAGRuntimeState, log_nag_schedule, resolve_nag_request
+from lightx2v.common.ops.guidance.nag_stats import NAGStats
 from lightx2v.models.input_encoders.hf.wan.t5.model import T5EncoderModel
 from lightx2v.models.networks.longcat_video_avatar.model import LongCatVideoAvatarModel
 from lightx2v.models.runners.default_runner import DefaultRunner
@@ -147,6 +149,10 @@ class LongCatVideoAvatarRunner(DefaultRunner):
 
     def create_input_info(self, request_data):
         info = super().create_input_info(request_data)
+        if type(info.enable_nag) is not bool:
+            raise ValueError("enable_nag must be a boolean")
+        if info.enable_nag and not isinstance(info.nag_negative_prompt, str):
+            raise ValueError("nag_negative_prompt must be a string")
         if isinstance(info.audio_path, str):
             info.audio_path = [info.audio_path]
         if not isinstance(info.audio_path, list) or len(info.audio_path) not in (1, 2) or not all(isinstance(path, str) and path.strip() for path in info.audio_path):
@@ -194,6 +200,12 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             raise ValueError(f"size must contain positive integer [height, width] divisible by {alignment}")
         return info
 
+    def _encode_text(self):
+        encoded = {"text": self.text_encoder.infer([self.input_info.prompt])[0]}
+        if self.nag is not None:
+            encoded["nag_text"] = self.text_encoder.infer([self.nag.prompt])[0]
+        return encoded
+
     def _run_input_encoder_local_s2v(self):
         if self.model.rank != 0:
             return {}
@@ -205,7 +217,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         frame_size = info.size
         inputs = {"audio": audio}
         if self.text_tp_group is None:
-            inputs["text"] = self.text_encoder.infer([info.prompt])[0]
+            inputs.update(self._encode_text())
         if info.image_path:
             with Image.open(info.image_path) as image:
                 image = ImageOps.exif_transpose(image).convert("RGB")
@@ -367,9 +379,19 @@ class LongCatVideoAvatarRunner(DefaultRunner):
         self.video_writer = None
         result_chunks = []
         self.check_stop()
+        self.nag = resolve_nag_request(input_info)
         encoded = self._run_and_broadcast(self.run_input_encoder)
-        text = self.text_encoder.infer([input_info.prompt])[0] if self.text_tp_group is not None else encoded.pop("text")
-        projected_text = self.model.pre_infer.project_text(text)
+        text = self._encode_text() if self.text_tp_group is not None else encoded
+        project_text = self.model.pre_infer.project_text
+        projected_text = project_text(text.pop("text"))
+        nag_state = None
+        if self.nag is not None:
+            nag_config = self.nag.config
+            sigmas = self.scheduler.sigmas[: self.scheduler.infer_steps]
+            active_steps = nag_config.active_steps(sigmas)
+            stats = NAGStats(self.nag, self.model.group) if self.nag.stats_path is not None else None
+            nag_state = NAGRuntimeState(nag_config, project_text(text.pop("nag_text")), active_steps, stats)
+            log_nag_schedule(nag_config, sigmas, active_steps)
         audio = encoded["audio"]
         radius = self.config["audio_window"] // 2
         indices = torch.arange(input_info.num_frames, device=self.init_device)[:, None] + torch.arange(-radius, radius + 1, device=self.init_device)
@@ -382,7 +404,7 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             start = index * (input_info.num_frames - OVERLAP_FRAMES)
             segment_audio = audio[:, (indices + start).clamp(0, audio.shape[1] - 1)]
             # All continuation segments in this request share the same anchored grid.
-            self.inputs = self.model.prepare_condition(projected_text, segment_audio, encoded.get("speaker_masks"), rope=self.inputs["rope"] if index > 1 else None)
+            self.inputs = self.model.prepare_condition(projected_text, segment_audio, encoded.get("speaker_masks"), rope=self.inputs["rope"] if index > 1 else None, nag_state=nag_state)
             latents = run_segment(index)
             self.check_stop()
             has_next_segment = index + 1 < input_info.num_segments
@@ -393,6 +415,8 @@ class LongCatVideoAvatarRunner(DefaultRunner):
             if has_next_segment or input_info.save_result_path or input_info.return_result_tensor:
                 outputs = self._run_and_broadcast(self._decode_segment, latents, index, has_next_segment, result_chunks)
                 reference = outputs.get("reference")
+        if nag_state is not None and nag_state.stats is not None:
+            nag_state.stats.save()
         return torch.cat(result_chunks) if result_chunks else None
 
     @torch.no_grad()
